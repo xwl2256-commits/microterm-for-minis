@@ -1,11 +1,58 @@
+// host CSPRNG for both WASI adapters. No generated data is logged.
+function installHostRandom(wasi, memory, counters, cpu) {
+  const index = cpu * 4;
+  Atomics.store(counters, index, 1);
+  wasi.random_get = (ptr, n) => {
+    n >>>= 0;
+    Atomics.add(counters, index + 1, 1);
+    let tmp;
+    try {
+      const dst = new Uint8Array(memory().buffer, ptr >>> 0, n);
+      tmp = new Uint8Array(Math.min(n, 65536));
+      for (let off = 0; off < n; off += tmp.length) {
+        const part = tmp.subarray(0, n - off);
+        crypto.getRandomValues(part);
+        dst.set(part, off);
+      }
+      Atomics.add(counters, index + 2, n);
+      return 0;
+    } catch (_) {
+      Atomics.add(counters, index + 3, 1);
+      return 29; // WASI ERRNO_IO: no insecure fallback
+    } finally {
+      if (tmp) tmp.fill(0);
+    }
+  };
+}
+
+// Each CPU gets its own closure. Only count reads inside the VMGenID ISR on
+// this CPU. The final word is fresh host memory, never part of the snapshot.
+// Linux 7.4 arm64 extract_entropy() takes 32 bytes (24 + 8) via SMCCC.
+function generationIRQ(stats, cpu) {
+  const gate = stats.length - 1, at = cpu * 4;
+  let start = null;
+  return active => {
+    if (active) {
+      start = Atomics.load(stats, at + 2);
+      return;
+    }
+    if (start === null) return;
+    const delta = (Atomics.load(stats, at + 2) - start) >>> 0;
+    start = null;
+    const ok = delta === 32 && Atomics.load(stats, at + 3) === 0;
+    Atomics.compareExchange(stats, gate, 0, ok ? 1 : -1);
+  };
+}
 // Modified for the Minis iPhone provider (2026-12-26). Derived from xlab/MicroTerm. See licenses/NOTICE.md.
 if (typeof SharedArrayBuffer === 'undefined') { try { self.SharedArrayBuffer = new WebAssembly.Memory({initial: 0, maximum: 0, shared: true}).buffer.constructor; } catch (e) {} }
-self.WASM_TAG = '1ac8f99f6ead7074';
+self.WASM_TAG = 'd29da36f165a7544';
 /* global WASI, ConsoleStdout, Directory, File, Fd, PreopenDirectory, wasi, TinyArmJitHost */
 /* Microterm TinyARM Wasm + SMP + JIT + Chunked R2/OPFS + Workspace + WSNet Worker */
 
 importScripts('./browser_wasi_shim/index.js');
 importScripts('./tinyarm-jit.js');
+importScripts('./microterm-poll.js');
+importScripts('./microterm-clock.js');
 
 // Fix WASI preview1 Filestat layout in browser_wasi_shim (atim/mtim/ctim must be
 // 8-byte aligned at offsets 40, 48, 56; the bundled shim wrote 38, 46, 52 which
@@ -74,6 +121,13 @@ let opfsRootfsHandle = null;
 let opfsDiskPort = null;
 let opfsDiskCtrl = null;
 let opfsDiskInode = null;
+
+function discardDiskRange(wasiInstance, dataDiskInode, fd, offset, length) {
+  const target = wasiInstance.fds[fd >>> 0];
+  if (!dataDiskInode || !(target instanceof OpenOpfsSparseDiskFile) || target.inode !== dataDiskInode) return -1;
+  if (offset < 0n || length <= 0n || offset + length > BigInt(dataDiskInode.size) || length > 0x80000000n) return -1;
+  return dataDiskInode.rpc(DISK_OP_DISCARD, offset, Number(length)).ok ? 0 : -1;
+}
 let opfsSnapBinHandle = null;
 let opfsSnapMetaHandle = null;
 let snapshotMetaTemplate = null;
@@ -488,6 +542,7 @@ const DISK_OP_READ = 1;
 const DISK_OP_WRITE = 2;
 const DISK_OP_FLUSH = 3;
 const DISK_OP_CLOSE = 4;
+const DISK_OP_DISCARD = 5;
 
 class OpfsSparseDiskInode {
   constructor(opPort, ctrl, payload, sizeBytes) {
@@ -1788,121 +1843,15 @@ function wasiNow(clockId) {
   return BigInt(Math.round(performance.now() * 1000000));
 }
 
-function writePollEvent(view, ptr, userdata, eventType) {
-  view.setBigUint64(ptr, userdata, true);
-  view.setUint16(ptr + 8, wasi.ERRNO_SUCCESS, true);
-  view.setUint8(ptr + 10, eventType);
-  view.setUint8(ptr + 11, 0);
-  view.setUint32(ptr + 12, 0, true);
-  view.setBigUint64(ptr + 16, 0n, true);
-  view.setUint16(ptr + 24, 0, true);
-  view.setUint16(ptr + 26, 0, true);
-  view.setUint32(ptr + 28, 0, true);
-}
-
-function installPollOneoff(instance, connfd) {
-  instance.wasiImport.poll_oneoff = (subsPtr, eventsPtr, subCount, eventCountPtr) => {
-    subsPtr >>>= 0;
-    eventsPtr >>>= 0;
-    subCount >>>= 0;
-    eventCountPtr >>>= 0;
-    if (subCount === 0 || !eventCountPtr) return wasi.ERRNO_INVAL;
-    const memory = instance.inst?.exports?.memory;
-    if (!memory) return wasi.ERRNO_INVAL;
-
-    const view = new DataView(memory.buffer);
-    const subSize = 48;
-    const eventSize = 32;
-    let emitted = 0;
-
-    // First pass: check immediate readiness for stdin / socket / clock
-    let clockPtr = 0;
-    let clockWaitMs = 0;
-    for (let i = 0; i < subCount; i += 1) {
-      const ptr = subsPtr + i * subSize;
-      const userdata = view.getBigUint64(ptr, true);
-      const eventType = view.getUint8(ptr + 8);
-
-      if (eventType === wasi.EVENTTYPE_FD_READ) {
-        const fd = view.getInt32(ptr + 16, true);
-        if (fd === connfd) {
-          if (sockIsReadableFast()) {
-            writePollEvent(view, eventsPtr + emitted * eventSize, userdata, eventType);
-            emitted += 1;
-          }
-          continue;
-        }
-        const fdObj = instance.fds[fd];
-        if (fdObj && (!fdObj.fd_read_ready || fdObj.fd_read_ready())) {
-          writePollEvent(view, eventsPtr + emitted * eventSize, userdata, eventType);
-          emitted += 1;
-        }
-        continue;
-      }
-
-      if (eventType === wasi.EVENTTYPE_FD_WRITE) {
-        writePollEvent(view, eventsPtr + emitted * eventSize, userdata, eventType);
-        emitted += 1;
-        continue;
-      }
-
-      if (eventType === wasi.EVENTTYPE_CLOCK) {
-        const clockId = view.getUint32(ptr + 16, true);
-        const timeout = view.getBigUint64(ptr + 24, true);
-        const flags = view.getUint16(ptr + 40, true);
-        const abs = (flags & wasi.SUBCLOCKFLAGS_SUBSCRIPTION_CLOCK_ABSTIME) !== 0;
-        const now = wasiNow(clockId);
-        const deadline = abs ? timeout : now + timeout;
-        const diffNs = deadline > now ? deadline - now : 0n;
-        const ms = Number((diffNs + 999999n) / 1000000n);
-        if (ms <= 0) {
-          writePollEvent(view, eventsPtr + emitted * eventSize, userdata, eventType);
-          emitted += 1;
-        } else if (!clockPtr || ms < clockWaitMs) {
-          clockPtr = ptr;
-          clockWaitMs = Math.min(ms, 200);
-        }
-        continue;
-      }
-
-      return wasi.ERRNO_INVAL;
-    }
-
-    // If nothing ready yet and a clock was requested, wait on stdin write index so
-    // keystrokes wake the VM instantaneously while respecting the clock deadline.
-    if (emitted === 0 && clockPtr) {
-      if (stdinFd && stdinFd.ctrl) {
-        const writeIdx = Atomics.load(stdinFd.ctrl, 1);
-        Atomics.wait(stdinFd.ctrl, 1, writeIdx, Math.min(clockWaitMs, 15));
-      } else if (typeof SharedArrayBuffer === 'function' && typeof Atomics.wait === 'function') {
-        const sleeper = new Int32Array(new SharedArrayBuffer(4));
-        Atomics.wait(sleeper, 0, 0, Math.min(clockWaitMs, 15));
-      }
-
-      // Re-check ready fds and fire clock
-      for (let i = 0; i < subCount; i += 1) {
-        const ptr = subsPtr + i * subSize;
-        const userdata = view.getBigUint64(ptr, true);
-        const eventType = view.getUint8(ptr + 8);
-        if (eventType === wasi.EVENTTYPE_FD_READ) {
-          const fd = view.getInt32(ptr + 16, true);
-          if (fd === connfd && sockIsReadableFast()) {
-            writePollEvent(view, eventsPtr + emitted * eventSize, userdata, eventType);
-            emitted += 1;
-          } else if (fd === 0 && stdinFd && stdinFd.fd_read_ready()) {
-            writePollEvent(view, eventsPtr + emitted * eventSize, userdata, eventType);
-            emitted += 1;
-          }
-        } else if (eventType === wasi.EVENTTYPE_CLOCK) {
-          writePollEvent(view, eventsPtr + emitted * eventSize, userdata, eventType);
-          emitted += 1;
-        }
-      }
-    }
-
-    view.setUint32(eventCountPtr, emitted, true);
-    return wasi.ERRNO_SUCCESS;
-  };
+function installPollOneoff(instance, connfd, monotonicNow) {
+  const now = id => monotonicNow && id === wasi.CLOCKID_MONOTONIC ? monotonicNow() : wasiNow(id);
+  function readable(fd) {
+    if (fd === connfd) return sockIsReadableFast();
+    const obj = instance.fds[fd];
+    return obj && (!obj.fd_read_ready || obj.fd_read_ready());
+  }
+  instance.wasiImport.poll_oneoff = (subs, events, count, nready) =>
+    pollOneoff(instance.inst?.exports?.memory, subs, events, count, nready, now, readable, stdinFd?.ctrl);
 }
 
 // ---------------------------------------------------------------------------
@@ -2183,7 +2132,7 @@ async function loadJitLib() {
   }
 }
 
-async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats) {
+async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats, guestClock, rngStats) {
   const mailboxSab = new SharedArrayBuffer(64 * 16);
   const mailbox = new Int32Array(mailboxSab);
   if (smpCount <= 1) {
@@ -2215,7 +2164,8 @@ async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitS
           mailboxSab,
           jitEnabled,
           jitStats,
-          bootTimeOriginMs: performance.timeOrigin,
+          rngStats, bootTimeOriginMs: performance.timeOrigin,
+          guestClock,
         });
       }),
     );
@@ -2280,7 +2230,9 @@ async function boot(message) {
 
   const dataDiskInode = attachMainThreadDataDisk(message.dataDisk || null);
   const packId = message.manifest?.id || 'default';
-  const snapStorePromise = (message.snapshotsEnabled !== false
+  // Older pages have no interrupt completion gate. Cold boot rather than
+  // accepting a snapshot that the page cannot verify before the handshake.
+  const snapStorePromise = (message.rngStats && message.snapshotsEnabled !== false
     ? tryOpenSnapshotHandles(packId)
     : Promise.resolve(null)
   ).then(res => {
@@ -2460,7 +2412,13 @@ async function boot(message) {
 
     const args = useSnapshot ? [...baseArgs, '-snapshot', '/snap/snapshot.bin'] : [...baseArgs];
     const wasiInstance = new WASI(args, env, fds, {debug: !!message.wasiDebug});
-    installPollOneoff(wasiInstance, SOCKET_CONN_FD);
+    message.rngStats ??= new Int32Array(new SharedArrayBuffer(smpCount * 16 + 4));
+    installHostRandom(wasiInstance.wasiImport, () => activeMemory, message.rngStats, 0);
+    const guestClock = await prepareGuestClock();
+    const monotonicNow = installGuestClock(
+      wasiInstance.wasiImport, () => wasiInstance.inst.exports.memory, guestClock, performance.timeOrigin,
+    );
+    installPollOneoff(wasiInstance, SOCKET_CONN_FD, monotonicNow);
     if (message.enableNet) {
       installSocketHooks(wasiInstance, SOCKET_LISTEN_FD, SOCKET_CONN_FD);
     }
@@ -2479,7 +2437,7 @@ async function boot(message) {
         postStatus('spawning', `Starting ${smpCount} CPU worker cores...`);
       }
       const tSpawn0 = performance.now();
-      const spawned = await preSpawnCpuWorkers(wasmModule, activeMemory, smpCount, jitEnabled, jitStats);
+      const spawned = await preSpawnCpuWorkers(wasmModule, activeMemory, smpCount, jitEnabled, jitStats, guestClock, message.rngStats);
       spawnMs = Math.round(performance.now() - tSpawn0);
       mailbox = spawned.mailbox;
 
@@ -2488,6 +2446,8 @@ async function boot(message) {
       }
 
       importObj.tinyarm_host = {
+        vmgenid_irq: generationIRQ(message.rngStats, 0),
+        tinyarm_wasm_disk_discard: (fd, offset, length) => discardDiskRange(wasiInstance, dataDiskInode, fd, offset, length),
         tinyarm_wasm_spawn_cpu(cpuIndex, arg, stackTop) {
           if (!mailbox || cpuIndex < 1 || cpuIndex >= smpCount) return -1;
           const slot = cpuIndex * 4;
@@ -2508,7 +2468,7 @@ async function boot(message) {
         : `Booting ${message.manifest?.label || 'Linux'} (${smpCount}c${jitEnabled ? ', JIT' : ''})...`,
     );
     const tInst0 = performance.now();
-    if (jitHost) jitHost.collectWhenAsked(importObj.wasi_snapshot_preview1, 0);
+    if (jitHost) jitHost.collectWhenAsked(importObj.wasi_snapshot_preview1);
     const wasmInstance = await WebAssembly.instantiate(wasmModule, importObj);
     const instantiateMs = Math.round(performance.now() - tInst0);
     if (jitHost) {
@@ -2544,6 +2504,7 @@ async function boot(message) {
 
     postMessage({
       type: 'vm-boot-mode',
+      vmgenid: true,
       resumedFromSnapshot: useSnapshot,
       openChannels: useSnapshot ? (snapMeta?.openChannels || []) : [],
       diskWriteGen: currentDiskGen,

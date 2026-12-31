@@ -1,3 +1,48 @@
+// host CSPRNG for both WASI adapters. No generated data is logged.
+function installHostRandom(wasi, memory, counters, cpu) {
+  const index = cpu * 4;
+  Atomics.store(counters, index, 1);
+  wasi.random_get = (ptr, n) => {
+    n >>>= 0;
+    Atomics.add(counters, index + 1, 1);
+    let tmp;
+    try {
+      const dst = new Uint8Array(memory().buffer, ptr >>> 0, n);
+      tmp = new Uint8Array(Math.min(n, 65536));
+      for (let off = 0; off < n; off += tmp.length) {
+        const part = tmp.subarray(0, n - off);
+        crypto.getRandomValues(part);
+        dst.set(part, off);
+      }
+      Atomics.add(counters, index + 2, n);
+      return 0;
+    } catch (_) {
+      Atomics.add(counters, index + 3, 1);
+      return 29; // WASI ERRNO_IO: no insecure fallback
+    } finally {
+      if (tmp) tmp.fill(0);
+    }
+  };
+}
+
+// Each CPU gets its own closure. Only count reads inside the VMGenID ISR on
+// this CPU. The final word is fresh host memory, never part of the snapshot.
+// Linux 7.4 arm64 extract_entropy() takes 32 bytes (24 + 8) via SMCCC.
+function generationIRQ(stats, cpu) {
+  const gate = stats.length - 1, at = cpu * 4;
+  let start = null;
+  return active => {
+    if (active) {
+      start = Atomics.load(stats, at + 2);
+      return;
+    }
+    if (start === null) return;
+    const delta = (Atomics.load(stats, at + 2) - start) >>> 0;
+    start = null;
+    const ok = delta === 32 && Atomics.load(stats, at + 3) === 0;
+    Atomics.compareExchange(stats, gate, 0, ok ? 1 : -1);
+  };
+}
 // Modified for the Minis iPhone provider (2026-12-26). Derived from xlab/MicroTerm. See licenses/NOTICE.md.
 if (typeof SharedArrayBuffer === 'undefined') { try { self.SharedArrayBuffer = new WebAssembly.Memory({initial: 0, maximum: 0, shared: true}).buffer.constructor; } catch (e) {} }
 /* global TinyArmJitHost */
@@ -12,8 +57,10 @@ if (typeof SharedArrayBuffer === 'undefined') { try { self.SharedArrayBuffer = n
  */
 
 importScripts('./tinyarm-jit.js');
+importScripts('./microterm-poll.js');
+importScripts('./microterm-clock.js');
 
-function makeMinimalWasi(memory, cpuIndex, postLog, bootTimeOriginMs) {
+function makeMinimalWasi(memory, cpuIndex, postLog, bootTimeOriginMs, guestClock) {
   const ERRNO_SUCCESS = 0;
   const ERRNO_BADF = 8;
   const ERRNO_INVAL = 28;
@@ -30,6 +77,7 @@ function makeMinimalWasi(memory, cpuIndex, postLog, bootTimeOriginMs) {
       : 0;
 
   function nowNs(clockId) {
+    if (monotonicNow && clockId === 1) return monotonicNow();
     if (clockId === CLOCKID_REALTIME) {
       return BigInt(Date.now()) * 1000000n;
     }
@@ -120,40 +168,8 @@ function makeMinimalWasi(memory, cpuIndex, postLog, bootTimeOriginMs) {
     path_rename: () => ERRNO_NOSYS,
     path_symlink: () => ERRNO_NOSYS,
     path_unlink_file: () => ERRNO_NOSYS,
-    poll_oneoff: (subsPtr, eventsPtr, nsubs, neventsPtr) => {
-      subsPtr >>>= 0;
-      eventsPtr >>>= 0;
-      nsubs >>>= 0;
-      neventsPtr >>>= 0;
-      if (nsubs === 0 || !neventsPtr) return ERRNO_INVAL;
-      const v = new DataView(memory.buffer);
-      let emitted = 0;
-      const sleeper = new Int32Array(new SharedArrayBuffer(4));
-      for (let i = 0; i < nsubs; i += 1) {
-        const ptr = subsPtr + i * 48;
-        const userdata = v.getBigUint64(ptr, true);
-        const type = v.getUint8(ptr + 8);
-        if (type === 0) {
-          const clockId = v.getUint32(ptr + 16, true);
-          const timeout = v.getBigUint64(ptr + 24, true);
-          const flags = v.getUint16(ptr + 40, true);
-          const abs = (flags & 1) !== 0;
-          const now = nowNs(clockId);
-          const deadline = abs ? timeout : now + timeout;
-          if (deadline > now) {
-            const ms = Number((deadline - now + 999999n) / 1000000n);
-            Atomics.wait(sleeper, 0, 0, Math.min(ms, 2147483647));
-          }
-          const ep = eventsPtr + emitted * 32;
-          v.setBigUint64(ep, userdata, true);
-          v.setUint16(ep + 8, ERRNO_SUCCESS, true);
-          v.setUint8(ep + 10, 0);
-          emitted += 1;
-        }
-      }
-      v.setUint32(neventsPtr, emitted, true);
-      return ERRNO_SUCCESS;
-    },
+    poll_oneoff: (subs, events, count, nready) =>
+      pollOneoff(memory, subs, events, count, nready, nowNs),
     proc_exit: (code) => {
       throw new Error(`cpu${cpuIndex} proc_exit(${code})`);
     },
@@ -176,6 +192,7 @@ function makeMinimalWasi(memory, cpuIndex, postLog, bootTimeOriginMs) {
     sock_shutdown: () => ERRNO_NOSYS,
   };
 
+  const monotonicNow = installGuestClock(base, () => memory, guestClock, bootTimeOriginMs, cpuIndex);
   return new Proxy(base, {
     get(target, prop) {
       if (prop in target) return target[prop];
@@ -199,6 +216,9 @@ self.onmessage = async (event) => {
     }
 
     const tinyarmHost = {
+      vmgenid_irq: generationIRQ(msg.rngStats, cpuIndex),
+      // Device I/O runs on the primary worker. Never touch its shared disk RPC here.
+      tinyarm_wasm_disk_discard: () => -1,
       tinyarm_wasm_spawn_cpu: () => -1,
       ...(jitHost ? jitHost.imports() : {}),
     };
@@ -210,9 +230,11 @@ self.onmessage = async (event) => {
         postMessage({ type: stream, buffer: bytes.buffer }, [bytes.buffer]);
       },
       bootTimeOriginMs,
+      msg.guestClock,
     );
 
-    if (jitHost) jitHost.collectWhenAsked(wasiImport, performance.timeOrigin - bootTimeOriginMs || 0);
+    installHostRandom(wasiImport, () => memory, msg.rngStats, cpuIndex);
+    if (jitHost) jitHost.collectWhenAsked(wasiImport);
     const instance = await WebAssembly.instantiate(wasmModule, {
       env: { memory },
       wasi_snapshot_preview1: wasiImport,

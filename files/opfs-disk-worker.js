@@ -25,6 +25,7 @@ const OP_READ = 1;
 const OP_WRITE = 2;
 const OP_FLUSH = 3;
 const OP_CLOSE = 4;
+const OP_DISCARD = 5;
 
 let ctrl = null;
 let payload = null;
@@ -307,6 +308,47 @@ async function doWrite(offset, len) {
   return pos;
 }
 
+// DISCARD promises no particular old contents to the guest. Leave interior
+// ranges alone: OPFS has no hole punching and writing zeros may allocate more.
+// Delete a file only if every byte it represents is discarded, otherwise
+// truncate only when the requested range reaches its current logical end.
+async function doDiscard(offset, len) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(len) ||
+      len <= 0 || len > 0x80000000 || offset > diskSizeBytes || len > diskSizeBytes - offset ||
+      offset % 4096 || len % 4096) throw new RangeError('invalid discard range');
+  let changed = false, reclaimed = 0;
+  const end = offset + len;
+  for (let idx = Math.floor(offset / EXTENT_BYTES); idx * EXTENT_BYTES < end; idx++) {
+    if (!existingExtents.has(idx)) continue;
+    const base = idx * EXTENT_BYTES;
+    const lo = Math.max(offset - base, 0), hi = Math.min(end - base, EXTENT_BYTES);
+    const entry = await openExtent(idx, false);
+    const size = entry.handle.getSize();
+    if (lo >= size || hi < size) continue;
+    // Persist a new generation before the first destructive step, so a crash
+    // cannot pair the changed disk with an older snapshot of the guest cache.
+    if (!changed) {
+      diskWriteGen += 1;
+      metaDirty = true;
+      publishWriteGen();
+      await writeMeta(diskSizeBytes);
+      changed = true;
+    }
+    if (lo === 0) {
+      entry.handle.close();
+      openHandles.delete(idx);
+      await diskDir.removeEntry(`e${idx}`);
+      existingExtents.delete(idx);
+    } else {
+      entry.handle.truncate(lo);
+      entry.dirty = true;
+      scheduleFlush();
+    }
+    reclaimed += size - lo;
+  }
+  return reclaimed;
+}
+
 const CTRL_AWAKE = 10;
 const STAY_MS = 2; // after the last access
 const TURN_MS = 50; // then other messages and timers have their turn
@@ -368,6 +410,8 @@ async function handlePendingOp() {
       done = await doRead(offset, Math.min(len, payload.byteLength));
     } else if (op === OP_WRITE) {
       done = await doWrite(offset, Math.min(len, payload.byteLength));
+    } else if (op === OP_DISCARD) {
+      done = await doDiscard(offset, len);
     } else if (op === OP_FLUSH) {
       flushDirtyHandles();
       if (metaDirty) {
@@ -379,6 +423,8 @@ async function handlePendingOp() {
         await writeMeta(diskSizeBytes);
       }
       closeAllHandles();
+    } else {
+      throw new RangeError('unknown disk operation');
     }
     publishWriteGen();
     Atomics.store(ctrl, CTRL_DONE, done | 0);

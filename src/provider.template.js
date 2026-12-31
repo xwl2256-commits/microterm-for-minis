@@ -49,7 +49,7 @@ if (/cpu-worker/.test(self.location)) {
 class MicroTermForMinis extends ComputerProvider {
   static id = 'io.github.xwl2256-commits.microterm-for-minis';
   static name = 'MicroTerm for Minis (unofficial)';
-  static version = '1.0.4';
+  static version = '1.0.5';
   static api = 1;
   static description = 'Alpine Linux in an emulator on this iPhone. The first start downloads about 14 MB plus Alpine, the first command some tools.';
   static browser = true;
@@ -217,6 +217,7 @@ class MicroTermForMinis extends ComputerProvider {
             await page.close().catch(() => {});
             this.failed = {};
           }
+          if (String(e.message).includes('VMGenID:')) throw e;
           // Other files than before, after an update: with those it had, then.
           if (!kept || fresh || list.by === kept.by || !this.places(config.source).includes(kept.base)) throw e;
           console.warn('the new emulator files did not start:', e.message);

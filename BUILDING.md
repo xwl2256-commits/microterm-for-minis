@@ -23,7 +23,7 @@ python3 scripts/build.py build
 python3 scripts/build.py check
 ```
 
-`build` fetches the exact commits, applies `patches/emulator.patch`, `patches/s16.patch` and `patches/balloon.patch` in this order, compiles TinyARM with the same options as `zig build web -Dwasm-jit=true`, then applies `tinyarm-web.patch` and `microterm-web.patch` to their original worker sources. The last worker delta is `patches/s16-web.patch`. It also incorporates `page.html` and provider template, verifies all files and emits `dist/provider.js`, `dist/files.json` and `dist/files/`. It reuses the existing boot artifacts, the kernel among them (they do not change for provider-level fixes).
+`build` fetches the exact commits, applies `patches/emulator.patch`, `patches/s16.patch`, `patches/balloon.patch` and the SMCCC, VMGenID, boot seed and discard patches, then compiles TinyARM with the same options as `zig build web -Dwasm-jit=true`. The TinyARM worker patches are applied in order: `tinyarm-web.patch`, `s16-web.patch`, `jit-clock.patch`. The MicroTerm worker patches add polling, clock, host randomness, restore and discard support after `microterm-web.patch`. It also incorporates `page.html` and provider template, verifies all files and emits `dist/provider.js`, `dist/files.json` and `dist/files/`. It reuses the existing boot artifacts, the kernel among them (they do not change for provider-level fixes).
 
 The build verifies JS syntax with Node, verifies the Wasm module with V8, checks the Wasm ABI tag embedded in the worker, checks all sizes and SHA-256 values, and checks decompressed kernel/boot ISO hashes. This is not an iOS runtime test; test a published candidate on a device or simulator before changing the live provider.
 
@@ -48,12 +48,31 @@ node tests/update.mjs
 node tests/s16.mjs
 node tests/balloon.mjs
 node tests/idle.mjs
+node tests/poll-oneoff.cjs
+node tests/poll-oneoff.cjs --real
+node tests/clock.cjs
+node tests/clock-smp.cjs
+node tests/host-rng.mjs .
+node tests/resume-gate.mjs
+for unit in smccc_trng vmgenid boot_seeds; do zig test "src/$unit.zig" -O safe -j1; done
+# After building, use Node 24+ to boot the Linux image in Workers with private temporary files.
+node tests/vm-smoke.cjs dist 1 256
+node tests/vm-smoke.cjs dist 4 384
+node tests/opfs-discard.cjs dist
+node tests/trim-vm.cjs dist 1
+node tests/trim-vm.cjs dist 2
 (cd src/agent && go test ./...)
 ```
 
 The JavaScript tests use Node only and cover provider logic, data transport and update rollback. The Go tests run the network-independent unit tests. A few tests requiring Minis or an iPhone bridge are skipped on a normal host. These tests are offline logic checks, not a replacement for a real-device test.
 
 For a visual/device test use a separate computer in Minis pointing at the generated provider on a trusted local HTTPS URL or a staging branch; do not change default URLs in the source for testing. Never enable Phone Network blindly: the guest has all capabilities listed in the provider: it can see chat files and use the phone's commands.
+
+## Runtime checks
+
+Use `scripts/build.py build` and `check` for the runtime, including the added patches and `src/*.zig` files. The kernel accepts separate `/chosen/rng-seed` and `/chosen/kaslr-seed` values on cold boot. The Node smoke test replays early KASLR messages with a test-only init command, checks that both FDT fields were consumed, and restores a live snapshot twice. It does not run the iOS bridge or attach a personal data disk.
+
+On a device, check `dmesg` for `KASLR enabled`, `smccc_trng` in `/sys/class/misc/hw_random/rng_current`, and the `vmgenid` IRQ and a new kernel reseed notice after restoring. Snapshot gating is specific to the supplied Linux 7.4 image (32 bytes of SMCCC reads during the handler plus the HVC0 notice). Suppressed console output can reject a resume. The gate applies to new commands, not guest tasks already in a snapshot or userspace PRNG state. Web Crypto is not a certified physical TRNG. The original PID 1 entropy workaround is unchanged.
 
 ## Source layout
 

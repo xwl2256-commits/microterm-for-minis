@@ -67,6 +67,10 @@ function onLine(l) {
   for (let k = 0; k < n; k++, i += 2) out[k] = nibble(l[i]) << 4 | nibble(l[i + 1]);
   if (ch === PORT) return fromPort(out);
   const text = dec.decode(out);
+  if (ch === 0 && !reseedNotice) {
+    kernelLine = (kernelLine + text).slice(-4096);
+    reseedNotice = kernelLine.includes('crng reseeded due to virtual machine fork');
+  }
   if (ch === 1) { if (text.includes('minis-agent up') && events.up) events.up(); } else consoleTail = (consoleTail + text).slice(-3000);
 }
 
@@ -410,6 +414,21 @@ async function bringFiles(names, places) {
   await Promise.all([1, 2, 3, 4].map(async () => { while (left.length) await bringFile(left.shift(), places); }));
 }
 
+// This barrier protects new provider requests, not already-running guest tasks.
+// IRQ completion + successful in-handler SMCCC reads, and a *new* kernel notice
+// from this boot's HVC0 (not /dev/kmsg history) must both be observed.
+async function waitForReseed(stats, confirmed, limit = 15000) {
+  const until = performance.now() + limit;
+  while (performance.now() < until) {
+    const state = Atomics.load(stats, stats.length - 1);
+    if (state < 0) throw new Error('VMGenID: host entropy unavailable during reseed');
+    if (state === 1 && confirmed()) return;
+    await sleep(10);
+  }
+  throw new Error('VMGenID: no confirmed kernel reseed; refusing resumed session');
+}
+let reseedNotice = false, kernelLine = '';
+
 async function boot({ manifest, cores, memoryMB, diskMB, repositories, noSystem, bring, places, jit, os }) {
   const t0 = performance.now(), notes = [];
   if (!WebAssembly.validate(TAIL_CALL)) throw new Error('this computer needs iOS 18.2 or later' + (os ? ' (this is ' + os + ')' : ''));
@@ -426,6 +445,7 @@ async function boot({ manifest, cores, memoryMB, diskMB, repositories, noSystem,
   });
   disk.onmessage = e => { if (e.data.type === 'io-error') { notes.push('disk ' + e.data.op + ' at ' + e.data.offset + ': ' + e.data.error); console.error(notes.at(-1)); } };
 
+  const rngStats = new Int32Array(new SharedArrayBuffer(cores * 16 + 4));
   const input = new SharedArrayBuffer(8 + RING);
   ringCtl = new Int32Array(input, 0, 2); ring = new Uint8Array(input, 8);
   const up = once('up'), mode = once('mode');
@@ -461,10 +481,14 @@ async function boot({ manifest, cores, memoryMB, diskMB, repositories, noSystem,
   // use (it takes 170 MB with 4 cores, 300 MB with 8). Not said to be iOS, or the machine would get 384 MB.
   vm.postMessage({
     type: 'boot', wasmUrl: 'tinyarm.wasm', packBaseUrl: new URL('.', location.href).href, manifest, env: [], enableNet: false, jitEnabled: jit !== false, isIOS: false, guestRamMiB: memoryMB, maxMemoryPages: (memoryMB + 512) * 16,
-    args: ['-config', '/pack/config', '-console-channel', '1', ...(cores > 1 ? ['-smp', String(cores)] : [])], stdinBuffer: input,
+    args: ['-config', '/pack/config', '-console-channel', '1', ...(cores > 1 ? ['-smp', String(cores)] : [])], rngStats, stdinBuffer: input,
     dataDisk: { ctrlSab: diskCtl, payloadSab: diskData, sizeBytes: ready.sizeBytes, opPort: link.port2 }, phoneFiles
   }, phoneFiles ? [link.port2, phoneFiles.port] : [link.port2]);
   const how = await Promise.race([mode, dead]), t1 = performance.now();
+  // A pre-VMGenID worker can still be used during a cached rollback.
+  if (how.resumedFromSnapshot && how.vmgenid) {
+    await Promise.race([waitForReseed(rngStats, () => reseedNotice), dead]);
+  }
   let h = how.resumedFromSnapshot ? await Promise.race([greet(6000), dead]) : null;
   if (!h) {
     if (!how.resumedFromSnapshot) await Promise.race([up, dead, sleep(120000)]);

@@ -1,0 +1,98 @@
+--- a/src/tinyarm/fdt.zig
++++ b/src/tinyarm/fdt.zig
+@@ -159,6 +159,16 @@
+         try self.propStrings("compatible", &.{"simple-bus"});
+         try self.propEmpty("ranges");
+ 
++        const gen = @import("vmgenid.zig");
++        if (comptime gen.enabled) {
++            try self.beginNodeNum("rng", gen.offset);
++            try self.propString("compatible", "microsoft,vmgenid");
++            try self.propU64Pair("reg", gen.offset, 4096);
++            try self.propU32("interrupt-parent", gic_phandle);
++            try self.propU32List("interrupts", &.{ 0, gen.spi, 1 });
++            try self.endNode();
++        }
++
+         var virtio_index: u8 = 0;
+         while (virtio_index < params.virtio_count) : (virtio_index += 1) {
+             const addr = boot.virtio_base_addr + @as(u64, virtio_index) * boot.virtio_size;
+--- a/src/tinyarm/boot.zig
++++ b/src/tinyarm/boot.zig
+@@ -174,6 +174,7 @@
+     const low_ram = try allocator.alignedAlloc(u8, .@"16", low_len);
+     errdefer allocator.free(low_ram);
+     @memset(low_ram, 0);
++    if (comptime @import("vmgenid.zig").enabled) try @import("vmgenid.zig").init(low_ram);
+ 
+     const kernel_start: usize = @intCast(layout.kernel_offset);
+     @memcpy(ram[kernel_start .. kernel_start + kernel.len], kernel);
+--- a/src/tinyarm/snapshot.zig
++++ b/src/tinyarm/snapshot.zig
+@@ -67,7 +67,8 @@
+ /// 3: multi-core machines (core count, every core, GICv3).
+ /// 4: consoles and the multiport console from the config, its port state.
+ /// 5: the memory balloon's pages.
+-const machine_format = 5;
++/// 6: WASI with both the balloon and VMGenID. Either feature alone used 5.
++const machine_format = if (builtin.target.os.tag == .wasi) 6 else 5;
+ 
+ /// Changes whenever the raw-saved types change shape, so a snapshot from
+ /// another build is rejected instead of misread.
+@@ -561,6 +562,9 @@
+         devices.pending_notify_len = @intCast(parts.pending_notify_len);
+         var r: std.Io.Reader = .fixed(parts.runtime);
+         try machine.runtime.readSnapshot(&r);
++        if (comptime @import("vmgenid.zig").enabled) {
++            try @import("vmgenid.zig").restore(machine.image.low_ram, devices, boot.gic_dist_base_addr);
++        }
+     }
+ };
+ 
+--- a/src/tinyarm/devices.zig
++++ b/src/tinyarm/devices.zig
+@@ -658,6 +658,8 @@
+         }
+         if (offset >= 0x400 and offset < 0x800) return 0xa0a0_a0a0;
+         if (offset >= 0x800 and offset < 0xc00) return 0x0101_0101;
++        // Fixed rising-edge trigger for VMGenID SPI 15 (INTID 47).
++        if (@import("vmgenid.zig").enabled and offset == 0xc08) return 0x8000_0000;
+         if (offset >= 0xc00 and offset < 0xd00) return 0;
+         return switch (offset) {
+             0x000 => self.dist_ctlr,
+@@ -759,6 +761,7 @@
+             const bit_mask = @as(u32, 1) << bit;
+             self.pending[index] &= ~bit_mask;
+             self.active[index] |= bit_mask;
++            @import("vmgenid.zig").irq(@intCast(index * 32 + bit), true);
+             return @as(u32, @intCast(index * 32)) + bit;
+         }
+         return 1023;
+@@ -778,6 +781,7 @@
+         if (intid >= gic_max_irqs) return;
+         const index: usize = @intCast(intid / 32);
+         const mask = @as(u32, 1) << @intCast(intid % 32);
++        if (self.active[index] & mask != 0) @import("vmgenid.zig").irq(intid, false);
+         self.active[index] &= ~mask;
+     }
+ };
+--- a/src/tinyarm/gicv3.zig
++++ b/src/tinyarm/gicv3.zig
+@@ -233,6 +233,7 @@
+             const bit = @as(u32, 1) << @intCast(n % 32);
+             self.spi_latch[n / 32] &= ~bit;
+             self.spi_active[n / 32] |= bit;
++            @import("vmgenid.zig").irq(best.intid, true);
+         }
+         if (state.running_len < state.running.len) {
+             state.running[state.running_len] = .{ .intid = @intCast(best.intid), .prio = @intCast(best.prio) };
+@@ -283,6 +284,8 @@
+             self.cpus[cpu].active &= ~(@as(u32, 1) << @intCast(intid));
+         } else {
+             const n = intid - 32;
+-            self.spi_active[n / 32] &= ~(@as(u32, 1) << @intCast(n % 32));
++            const mask = @as(u32, 1) << @intCast(n % 32);
++            if (self.spi_active[n / 32] & mask != 0) @import("vmgenid.zig").irq(intid, false);
++            self.spi_active[n / 32] &= ~mask;
+         }
+     }

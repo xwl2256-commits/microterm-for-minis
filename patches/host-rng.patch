@@ -1,0 +1,48 @@
+--- a/webapp/public/tinyarm/microterm-worker.js
++++ b/webapp/public/tinyarm/microterm-worker.js
+@@ -2079,7 +2079,7 @@
+   }
+ }
+ 
+-async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats, guestClock) {
++async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats, guestClock, rngStats) {
+   const mailboxSab = new SharedArrayBuffer(64 * 16);
+   const mailbox = new Int32Array(mailboxSab);
+   if (smpCount <= 1) {
+@@ -2111,7 +2111,7 @@
+           mailboxSab,
+           jitEnabled,
+           jitStats,
+-          bootTimeOriginMs: performance.timeOrigin,
++          rngStats, bootTimeOriginMs: performance.timeOrigin,
+           guestClock,
+         });
+       }),
+@@ -2357,6 +2357,8 @@
+ 
+     const args = useSnapshot ? [...baseArgs, '-snapshot', '/snap/snapshot.bin'] : [...baseArgs];
+     const wasiInstance = new WASI(args, env, fds, {debug: !!message.wasiDebug});
++    message.rngStats ??= new Int32Array(new SharedArrayBuffer(smpCount * 16 + 4));
++    installHostRandom(wasiInstance.wasiImport, () => activeMemory, message.rngStats, 0);
+     const guestClock = await prepareGuestClock();
+     const monotonicNow = installGuestClock(
+       wasiInstance.wasiImport, () => wasiInstance.inst.exports.memory, guestClock, performance.timeOrigin,
+@@ -2380,7 +2381,7 @@
+         postStatus('spawning', `Starting ${smpCount} CPU worker cores...`);
+       }
+       const tSpawn0 = performance.now();
+-      const spawned = await preSpawnCpuWorkers(wasmModule, activeMemory, smpCount, jitEnabled, jitStats, guestClock);
++      const spawned = await preSpawnCpuWorkers(wasmModule, activeMemory, smpCount, jitEnabled, jitStats, guestClock, message.rngStats);
+       spawnMs = Math.round(performance.now() - tSpawn0);
+       mailbox = spawned.mailbox;
+ 
+--- a/webapp/public/tinyarm/microterm-cpu-worker.js
++++ b/webapp/public/tinyarm/microterm-cpu-worker.js
+@@ -185,6 +185,7 @@
+       msg.guestClock,
+     );
+ 
++    installHostRandom(wasiImport, () => memory, msg.rngStats, cpuIndex);
+     if (jitHost) jitHost.collectWhenAsked(wasiImport);
+     const instance = await WebAssembly.instantiate(wasmModule, {
+       env: { memory },

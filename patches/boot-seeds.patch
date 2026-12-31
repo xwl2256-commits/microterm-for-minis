@@ -1,0 +1,49 @@
+--- a/src/tinyarm/boot.zig
++++ b/src/tinyarm/boot.zig
+@@ -184,7 +184,10 @@
+         @memcpy(ram[initrd_start .. initrd_start + initrd.len], initrd);
+     }
+ 
++    const seeds = @import("boot_seeds.zig");
++    var slots: seeds.Slots = .{};
+     const fdt_bytes = try fdt.build(allocator, .{
++        .seed_slots = if (seeds.enabled) &slots else null,
+         .ram_size = layout.ram_size,
+         .kernel_addr = layout.kernel_addr,
+         .kernel_size = layout.kernel_size,
+@@ -198,7 +201,9 @@
+ 
+     const fdt_start: usize = @intCast(layout.fdt_addr - ram_base_addr);
+     if (fdt_start + fdt_bytes.len > ram.len) return error.FdtTooLarge;
+-    @memcpy(ram[fdt_start .. fdt_start + fdt_bytes.len], fdt_bytes);
++    const dtb = ram[fdt_start .. fdt_start + fdt_bytes.len];
++    @memcpy(dtb, fdt_bytes);
++    if (comptime seeds.enabled) try seeds.inject(dtb, slots);
+ 
+     return .{
+         .ram = ram,
+--- a/src/tinyarm/fdt.zig
++++ b/src/tinyarm/fdt.zig
+@@ -17,7 +17,9 @@
+ /// PAN, LOR or VHE).
+ pub const cpu_name = "tinyarm64-v8a";
+ 
++const seeds = @import("boot_seeds.zig");
+ pub const Params = struct {
++    seed_slots: ?*seeds.Slots = null,
+     ram_size: u64,
+     kernel_addr: u64,
+     kernel_size: u64,
+@@ -184,6 +186,12 @@
+ 
+         try self.beginNode("chosen");
+         try self.propString("bootargs", params.cmdline);
++        if (params.seed_slots) |slots| {
++            try self.propBytes("rng-seed", &@as([seeds.rng_len]u8, @splat(0)));
++            slots.rng = self.struct_block.items.len - seeds.rng_len;
++            try self.propBytes("kaslr-seed", &@as([seeds.kaslr_len]u8, @splat(0)));
++            slots.kaslr = self.struct_block.items.len - seeds.kaslr_len;
++        }
+         if (params.initrd_size > 0) {
+             try self.propU64("linux,initrd-start", params.initrd_addr);
+             try self.propU64("linux,initrd-end", params.initrd_addr + params.initrd_size);

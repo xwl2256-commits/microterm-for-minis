@@ -1,0 +1,118 @@
+--- a/webapp/public/tinyarm/microterm-cpu-worker.js
++++ b/webapp/public/tinyarm/microterm-cpu-worker.js
+@@ -13,8 +13,9 @@
+ 
+ importScripts('./tinyarm-jit.js');
+ importScripts('./microterm-poll.js');
+-
+-function makeMinimalWasi(memory, cpuIndex, postLog, bootTimeOriginMs) {
++importScripts('./microterm-clock.js');
++
++function makeMinimalWasi(memory, cpuIndex, postLog, bootTimeOriginMs, guestClock) {
+   const ERRNO_SUCCESS = 0;
+   const ERRNO_BADF = 8;
+   const ERRNO_INVAL = 28;
+@@ -31,6 +32,7 @@
+       : 0;
+ 
+   function nowNs(clockId) {
++    if (monotonicNow && clockId === 1) return monotonicNow();
+     if (clockId === CLOCKID_REALTIME) {
+       return BigInt(Date.now()) * 1000000n;
+     }
+@@ -145,6 +147,7 @@
+     sock_shutdown: () => ERRNO_NOSYS,
+   };
+ 
++  const monotonicNow = installGuestClock(base, () => memory, guestClock, bootTimeOriginMs, cpuIndex);
+   return new Proxy(base, {
+     get(target, prop) {
+       if (prop in target) return target[prop];
+@@ -179,9 +182,10 @@
+         postMessage({ type: stream, buffer: bytes.buffer }, [bytes.buffer]);
+       },
+       bootTimeOriginMs,
++      msg.guestClock,
+     );
+ 
+-    if (jitHost) jitHost.collectWhenAsked(wasiImport, performance.timeOrigin - bootTimeOriginMs || 0);
++    if (jitHost) jitHost.collectWhenAsked(wasiImport);
+     const instance = await WebAssembly.instantiate(wasmModule, {
+       env: { memory },
+       wasi_snapshot_preview1: wasiImport,
+--- a/webapp/public/tinyarm/microterm-worker.js
++++ b/webapp/public/tinyarm/microterm-worker.js
+@@ -7,6 +7,7 @@
+ importScripts('./browser_wasi_shim/index.js');
+ importScripts('./tinyarm-jit.js');
+ importScripts('./microterm-poll.js');
++importScripts('./microterm-clock.js');
+ 
+ // Fix WASI preview1 Filestat layout in browser_wasi_shim (atim/mtim/ctim must be
+ // 8-byte aligned at offsets 40, 48, 56; the bundled shim wrote 38, 46, 52 which
+@@ -1789,14 +1790,15 @@
+   return BigInt(Math.round(performance.now() * 1000000));
+ }
+ 
+-function installPollOneoff(instance, connfd) {
++function installPollOneoff(instance, connfd, monotonicNow) {
++  const now = id => monotonicNow && id === wasi.CLOCKID_MONOTONIC ? monotonicNow() : wasiNow(id);
+   function readable(fd) {
+     if (fd === connfd) return sockIsReadableFast();
+     const obj = instance.fds[fd];
+     return obj && (!obj.fd_read_ready || obj.fd_read_ready());
+   }
+   instance.wasiImport.poll_oneoff = (subs, events, count, nready) =>
+-    pollOneoff(instance.inst?.exports?.memory, subs, events, count, nready, wasiNow, readable, stdinFd?.ctrl);
++    pollOneoff(instance.inst?.exports?.memory, subs, events, count, nready, now, readable, stdinFd?.ctrl);
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -2077,7 +2079,7 @@
+   }
+ }
+ 
+-async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats) {
++async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats, guestClock) {
+   const mailboxSab = new SharedArrayBuffer(64 * 16);
+   const mailbox = new Int32Array(mailboxSab);
+   if (smpCount <= 1) {
+@@ -2110,6 +2112,7 @@
+           jitEnabled,
+           jitStats,
+           bootTimeOriginMs: performance.timeOrigin,
++          guestClock,
+         });
+       }),
+     );
+@@ -2354,7 +2357,11 @@
+ 
+     const args = useSnapshot ? [...baseArgs, '-snapshot', '/snap/snapshot.bin'] : [...baseArgs];
+     const wasiInstance = new WASI(args, env, fds, {debug: !!message.wasiDebug});
+-    installPollOneoff(wasiInstance, SOCKET_CONN_FD);
++    const guestClock = await prepareGuestClock();
++    const monotonicNow = installGuestClock(
++      wasiInstance.wasiImport, () => wasiInstance.inst.exports.memory, guestClock, performance.timeOrigin,
++    );
++    installPollOneoff(wasiInstance, SOCKET_CONN_FD, monotonicNow);
+     if (message.enableNet) {
+       installSocketHooks(wasiInstance, SOCKET_LISTEN_FD, SOCKET_CONN_FD);
+     }
+@@ -2373,7 +2380,7 @@
+         postStatus('spawning', `Starting ${smpCount} CPU worker cores...`);
+       }
+       const tSpawn0 = performance.now();
+-      const spawned = await preSpawnCpuWorkers(wasmModule, activeMemory, smpCount, jitEnabled, jitStats);
++      const spawned = await preSpawnCpuWorkers(wasmModule, activeMemory, smpCount, jitEnabled, jitStats, guestClock);
+       spawnMs = Math.round(performance.now() - tSpawn0);
+       mailbox = spawned.mailbox;
+ 
+@@ -2402,7 +2409,7 @@
+         : `Booting ${message.manifest?.label || 'Linux'} (${smpCount}c${jitEnabled ? ', JIT' : ''})...`,
+     );
+     const tInst0 = performance.now();
+-    if (jitHost) jitHost.collectWhenAsked(importObj.wasi_snapshot_preview1, 0);
++    if (jitHost) jitHost.collectWhenAsked(importObj.wasi_snapshot_preview1);
+     const wasmInstance = await WebAssembly.instantiate(wasmModule, importObj);
+     const instantiateMs = Math.round(performance.now() - tInst0);
+     if (jitHost) {

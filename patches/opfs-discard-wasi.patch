@@ -1,0 +1,28 @@
+diff --git a/src/tinyarm/virtio_runtime.zig b/src/tinyarm/virtio_runtime.zig
+index 9af5d3f..73d829a 100644
+--- a/src/tinyarm/virtio_runtime.zig
++++ b/src/tinyarm/virtio_runtime.zig
+@@ -104,7 +104,11 @@ const BlockBackend = struct {
+     fn discard(self: *BlockBackend, offset: u64, len: u64) void {
+         const file = self.file orelse return;
+         const inner = alignInward(offset, len) orelse return;
+-        _ = punchHole(file, inner.offset, inner.len);
++        if (comptime builtin.os.tag == .wasi) {
++            _ = tinyarm_wasm_disk_discard(file.handle, inner.offset, inner.len);
++        } else {
++            _ = punchHole(file, inner.offset, inner.len);
++        }
+     }
+ 
+     /// Makes the range read back as zeros: unmapped (a hole) where the guest
+@@ -1739,6 +1743,10 @@ fn alignInward(offset: u64, len: u64) ?AlignedRange {
+ }
+ 
+ /// struct fpunchhole for fcntl(F_PUNCHHOLE) on Darwin.
++// MicroTerm's WASI host can reclaim selected ranges of its sparse data file.
++// This is DISCARD only: success is not a promise that the range reads zero.
++extern "tinyarm_host" fn tinyarm_wasm_disk_discard(fd: std.os.wasi.fd_t, offset: u64, len: u64) i32;
++
+ const FPunchhole = extern struct {
+     fp_flags: u32 = 0,
+     reserved: u32 = 0,

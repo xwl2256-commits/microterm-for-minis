@@ -179,8 +179,6 @@ const RECORD_TO = "";
     return cachedStubFn;
   }
 
-  const CLOCK = Uint8Array.from(atob('AGFzbQEAAAABDQJgAX8BfGADf35/AX8CEQIBZQFtAgMAgIAEAWUBbgAAAwIBAQcFAQFjAAEKLQErACACIAAEfiAAEABEAAAAAICELkGinvwGBSAAEAD8BkLAhD1+CzcAAEEACw=='), c => c.charCodeAt(0));
-
   class TinyArmJitHost {
     constructor(opts = {}) {
       this.memory = opts.memory || null;
@@ -276,8 +274,11 @@ const RECORD_TO = "";
       }
     }
 
-    collectWhenAsked(wasi, offset) {
-      const now = id => {
+    collectWhenAsked(wasi) {
+      // preserve the installed WASI clock (including SMP alignment).
+      // The previous GC wrapper replaced it with performance.now().
+      const clock = wasi.clock_time_get;
+      wasi.clock_time_get = (id, precision, ptr) => {
         const at = performance.now(), since = at - this.collectedAt;
         if (since >= 30000 || since >= 1000 && this.asks && this.asks[0] !== this.asksSeen) {
           this.asksSeen = this.asks ? this.asks[0] : 0;
@@ -286,9 +287,8 @@ const RECORD_TO = "";
             for (let i = 0; i < 32; i += 1) new ArrayBuffer(128 << 20, { maxByteLength: 128 << 20 }).transferToFixedLength(0);
           } catch (_) {}
         }
-        return id ? Math.max(0, offset + at) : Date.now();
+        return clock(id, precision, ptr);
       };
-      wasi.clock_time_get = new WebAssembly.Instance(new WebAssembly.Module(CLOCK), { e: { m: this.memory, n: now } }).exports.c;
     }
 
     _costFeedback() {

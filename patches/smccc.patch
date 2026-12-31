@@ -1,0 +1,13 @@
+--- a/src/tinyarm/aarch64_cpu.zig
++++ b/src/tinyarm/aarch64_cpu.zig
+@@ -16181,6 +16181,10 @@
+     /// HVC/SMC, handled as PSCI firmware calls. Both are UNDEFINED at EL0.
+     fn handlePsciCall(self: *Cpu) !void {
+         if (self.current_el == 0) return error.UnsupportedInstruction;
++        // After the EL0 check, before UP and SMP PSCI dispatch.
++        if (comptime builtin.target.os.tag == .wasi) {
++            if (@import("smccc_trng.zig").dispatch(self.regs[0..4])) return;
++        }
+         const function_id: u32 = @truncate(self.regs[0]);
+         if (self.smpShared()) |shared| return self.smpPsciCall(shared, function_id);
+         switch (function_id) {

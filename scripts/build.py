@@ -87,6 +87,13 @@ def emulator(work, dest):
     apply(arm, 'emulator.patch')
     apply(arm, 's16.patch')
     apply(arm, 'balloon.patch')
+    apply(arm, 'smccc.patch')
+    apply(arm, 'vmgenid.patch')
+    apply(arm, 'boot-seeds.patch')
+    apply(arm, 'opfs-discard-wasi.patch')
+    shutil.copyfile(SOURCE/'boot_seeds.zig', arm/'src/tinyarm/boot_seeds.zig')
+    shutil.copyfile(SOURCE/'vmgenid.zig', arm/'src/tinyarm/vmgenid.zig')
+    shutil.copyfile(SOURCE/'smccc_trng.zig', arm/'src/tinyarm/smccc_trng.zig')
     if os.environ.get('DIRECT_ZIG') == '1':
         run('sh', ROOT/'scripts/zig-direct.sh', cwd=arm)
     else:
@@ -98,13 +105,25 @@ def emulator(work, dest):
         apply(tree, name+'-web.patch')
         if name == 'tinyarm':
             apply(tree, 's16-web.patch')
+        if name == 'microterm':
+            apply(tree, 'poll.patch')
+            apply(tree, 'clock.patch')
+            apply(tree, 'host-rng.patch')
+            apply(tree, 'vmgenid-web.patch')
+            apply(tree, 'opfs-discard-web.patch')
+        else:
+            apply(tree, 'jit-clock.patch')
         for path in LOCK[name]['files']:
             data = (tree/LOCK[name]['web']/path).read_bytes()
+            if path in ('microterm-worker.js', 'microterm-cpu-worker.js'):
+                data = (SOURCE/'host-rng.js').read_bytes() + data
             if path == 'microterm-worker.js':
                 require(data.count(b'__WASM_TAG__') == 1, 'Worker must reference this Wasm build')
                 data = data.replace(b'__WASM_TAG__', tag.encode())
             (dest/path).parent.mkdir(parents=True, exist_ok=True)
             (dest/path).write_bytes(data)
+    for helper in ('microterm-clock.js', 'microterm-poll.js'):
+        shutil.copyfile(SOURCE/helper, dest/helper)
     print('Built TinyARM, MicroTerm workers and WASI shim:', tag)
 
 

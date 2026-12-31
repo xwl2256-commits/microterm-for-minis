@@ -1,0 +1,41 @@
+--- a/webapp/public/tinyarm/microterm-worker.js
++++ b/webapp/public/tinyarm/microterm-worker.js
+@@ -2390,6 +2390,7 @@
+       }
+ 
+       importObj.tinyarm_host = {
++        vmgenid_irq: generationIRQ(message.rngStats, 0),
+         tinyarm_wasm_spawn_cpu(cpuIndex, arg, stackTop) {
+           if (!mailbox || cpuIndex < 1 || cpuIndex >= smpCount) return -1;
+           const slot = cpuIndex * 4;
+--- a/webapp/public/tinyarm/microterm-cpu-worker.js
++++ b/webapp/public/tinyarm/microterm-cpu-worker.js
+@@ -171,6 +171,7 @@
+     }
+ 
+     const tinyarmHost = {
++      vmgenid_irq: generationIRQ(msg.rngStats, cpuIndex),
+       tinyarm_wasm_spawn_cpu: () => -1,
+       ...(jitHost ? jitHost.imports() : {}),
+     };
+--- a/webapp/public/tinyarm/microterm-worker.js
++++ b/webapp/public/tinyarm/microterm-worker.js
+@@ -2177,7 +2177,9 @@
+ 
+   const dataDiskInode = attachMainThreadDataDisk(message.dataDisk || null);
+   const packId = message.manifest?.id || 'default';
+-  const snapStorePromise = (message.snapshotsEnabled !== false
++  // Older pages have no interrupt completion gate. Cold boot rather than
++  // accepting a snapshot that the page cannot verify before the handshake.
++  const snapStorePromise = (message.rngStats && message.snapshotsEnabled !== false
+     ? tryOpenSnapshotHandles(packId)
+     : Promise.resolve(null)
+   ).then(res => {
+@@ -2448,6 +2450,7 @@
+ 
+     postMessage({
+       type: 'vm-boot-mode',
++      vmgenid: true,
+       resumedFromSnapshot: useSnapshot,
+       openChannels: useSnapshot ? (snapMeta?.openChannels || []) : [],
+       diskWriteGen: currentDiskGen,
